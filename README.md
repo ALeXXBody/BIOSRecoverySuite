@@ -211,6 +211,18 @@ This tool is provided for educational and legitimate repair purposes only. Users
 
 The authors are not responsible for any damage caused by misuse of this software.
 
+## Support
+
+<div align="center">
+
+### ☕ [Buy Me A Coffee — ALeXXBody](https://buymeacoffee.com/alexxbody)
+
+*All support goes into hardware parts and tokens for building more free tools for the community.*
+
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-alexxbody-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/alexxbody)
+
+</div>
+
 ## License
 
 MIT License - see [LICENSE](LICENSE)
