@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tests.fixture_builder import write_fixtures
 
 os.environ.setdefault("BIOS_RECOVERY_NO_UPDATE_CHECK", "1")
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
 @pytest.fixture(scope="session")
@@ -38,6 +39,11 @@ def ec_dump(fixtures):
 @pytest.fixture(scope="session")
 def uefi_patch_image(fixtures):
     return fixtures["uefi_patch.bin"]
+
+
+@pytest.fixture(scope="session")
+def nested_polarity_fv_image(fixtures):
+    return fixtures["nested_polarity.bin"]
 
 
 @pytest.fixture(scope="session")

@@ -40,3 +40,12 @@
 #@desc Disable LNVBBSEC anti-tamper flag (required after modifying signed FVs)
 #@source github.com/digmorepaka/thinkpad-firmware-patches (tamper protection step)
 FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF 0 P:4C4E564242534543FB:4C4E564242534543FF
+
+#@group mec17xx_accept_any_unlock_code
+#@models X13 Gen4 T14 Gen3/Gen4 P14s/P16s Gen3/Gen4 T16 Gen2 (MEC17xx CertAuth BIOS)
+#@desc LenovoCertAuthDxe QR/unlock screen accepts ANY input (press Enter to clear SVP).
+#@desc Patch: verify function prologue -> xor eax,eax; ret (always "code accepted").
+#@desc Requires the ThinkShield Unlock Assistant patch first (0177 -> U1 screen).
+#@desc Reverse-engineered from X13 Gen 4 (NM-E961) SPI: LenovoCertAuthDxe entry
+#@desc 0x564 (module PE offset), challenge builder 0x6e8, expected code .data 0x72800.
+769B1A29-C083-450A-8C96-D750FAF4530E 10 P:48894c24084883ec2841b810000000488d15:31c0c390904883ec2841b810000000488d15

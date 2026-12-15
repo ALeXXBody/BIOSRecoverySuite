@@ -24,6 +24,7 @@ def test_registry_loaded(patcher):
     assert "xx60_xx80_advanced_menu" in keys
     assert "xx60_xx80_wwan_whitelist" in keys
     assert "xx40_plus_tamper_fix" in keys
+    assert "mec17xx_accept_any_unlock_code" in keys
     for g in patcher.groups:
         assert g["lines"], f"group {g['key']} has no parsed lines"
 
@@ -271,3 +272,36 @@ def test_file_alignment_follows_attribute_table(patcher):
     assert patcher._file_alignment(0x10) == 128
     assert patcher._file_alignment(0x18) == 512
     assert patcher._file_alignment(0x38) == 65536
+
+
+# ---------------------------------------------------------------------------
+# nested FV inside LZMA with erase polarity 1 (X13 Gen 4 DXE-body layout)
+# ---------------------------------------------------------------------------
+
+def test_parse_finds_files_in_nested_polarity_fv(patcher, nested_polarity_fv_image):
+    files = list(patcher.iter_files(_read(nested_polarity_fv_image)))
+    inner = [f for f in files if f.guid == UEFI_PATCH_TARGET_GUID]
+    assert len(inner) == 1
+    assert inner[0].storage is not None  # lives inside the LZMA container
+
+
+def test_scan_finds_pattern_in_nested_polarity_fv(patcher, nested_polarity_fv_image):
+    scan = patcher.scan(nested_polarity_fv_image)
+    assert scan["xx60_xx80_advanced_menu"]["matches"] == 1
+
+
+def test_apply_patches_nested_polarity_fv(patcher, nested_polarity_fv_image, tmp_path):
+    out = os.path.join(str(tmp_path), "nested_patched.bin")
+    report = patcher.apply(nested_polarity_fv_image, out)
+    assert report["matches_total"] == 1
+    assert report["success"]
+
+    # re-parse the output: pattern replaced, structure intact
+    files = {f.guid: f for f in patcher.iter_files(_read(out))}
+    inner = files[UEFI_PATCH_TARGET_GUID]
+    body = bytes(patcher._buffer_for(inner, bytearray(_read(out))))[
+        inner.off + inner.hdr_size : inner.off + inner.size
+    ]
+    assert ADV_PATTERN not in body
+    assert ADV_REPLACEMENT in body
+    assert patcher.scan(out)["xx60_xx80_advanced_menu"]["matches"] == 0

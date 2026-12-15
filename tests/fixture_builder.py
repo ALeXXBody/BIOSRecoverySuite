@@ -356,6 +356,53 @@ def build_uefi_patch_image() -> bytes:
     return fv
 
 
+def build_nested_polarity_fv_image() -> bytes:
+    """Outer FV (polarity 0) -> FFS file -> LZMA GUID section -> section chain
+    [RAW(0x19), FV(0x17)] where the inner FV sets the erase-polarity bit and its
+    single file uses state 0xF8 (valid only under polarity 1).
+
+    Regression: parse_sections used to hand attrs=0 to nested FVs, so every file
+    in a polarity-1 volume failed state validation and silently vanished —
+    exactly the layout of the X13 Gen 4 DXE body (nested FVs with polarity 1).
+    """
+    import lzma as _lzma
+
+    # --- inner FV: erase-polarity bit SET (erased bytes are 0x00) ---
+    inner_body_sec = _section(0x10, b"\x00" * 0x40 + ADV_PATTERN + b"\x00" * 0x20)
+    inner_file = _ffs_header(
+        UEFI_PATCH_TARGET_GUID, 0x07, 0x40, inner_body_sec, state=0xF8
+    )
+    inner_fv_len = 0x1000
+    inner = bytearray(_ffs2_fv_header(inner_fv_len))
+    attrs = int.from_bytes(inner[0x2C:0x30], "little") | 0x00000800
+    struct.pack_into("<I", inner, 0x2C, attrs)
+    struct.pack_into(
+        "<H", inner, 0x32, (0x10000 - sum(struct.unpack_from("<36H", inner))) & 0xFFFF
+    )
+    inner += inner_file
+    inner += b"\x00" * (inner_fv_len - len(inner))
+
+    chain = _section(0x19, b"NESTED-RAW" * 4) + _section(0x17, bytes(inner))
+    compressed = _lzma.compress(
+        chain,
+        format=_lzma.FORMAT_ALONE,
+        filters=[{"id": _lzma.FILTER_LZMA1, "preset": 9, "dict_size": 1 << 24}],
+    )
+    guid_sec = (
+        uuid.UUID("EE4E5898-3914-4259-9D6E-DC7BD79403CF").bytes_le
+        + struct.pack("<HH", 0x18, 0x01)
+        + compressed
+    )
+    lzma_sec = _section(0x02, guid_sec)
+    outer_file = _ffs_header(UEFI_PATCH_OTHER_GUID, 0x07, 0x40, lzma_sec)
+
+    fv_len = 0x10000
+    body = _pad_ffs(outer_file)
+    fv = _ffs2_fv_header(fv_len) + body
+    fv += b"\xFF" * (fv_len - len(fv))
+    return fv
+
+
 # real GUIDs from the badcaps autopatch driver set
 AUTOpatch_BOOTOPTION_GUID = "E0746C42-D3F9-4F8B-B211-1410957B9FF5"
 AUTOpatch_TRANSLATE_GUID = "826BCF56-BAC4-43F4-8EA1-8CDF0A121ABD"
@@ -396,6 +443,7 @@ def write_fixtures(outdir: str) -> dict[str, str]:
         "ec_firmware.bin": build_ec_firmware(),
         "ec_dump.bin": build_ec_image_dump(),
         "uefi_patch.bin": build_uefi_patch_image(),
+        "nested_polarity.bin": build_nested_polarity_fv_image(),
         "autopatch.bin": build_autopatch_fixture(),
     }
     paths = {}

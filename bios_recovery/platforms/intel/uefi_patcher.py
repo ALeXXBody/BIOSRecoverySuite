@@ -217,6 +217,23 @@ class UEFIPatcher:
         return (-sum(probe)) & 0xFF == buf[off + 0x10]
 
     @staticmethod
+    def _fv_header_params(buf, fv_off: int, limit: int):
+        """(header_length, attributes) from an FV header at fv_off, or None.
+
+        Nested FVs (inside compressed sections) carry their own erase polarity
+        and header length; hardcoded defaults mis-parse them (state bits then
+        fail validation and every file inside is dropped)."""
+        if fv_off + 0x38 > limit:
+            return None
+        if bytes(buf[fv_off + 0x28 : fv_off + 0x2C]) != FV_SIGNATURE:
+            return None
+        hdr_len = struct.unpack_from("<H", buf, fv_off + 0x30)[0]
+        attrs = struct.unpack_from("<I", buf, fv_off + 0x2C)[0]
+        if not (0x48 <= hdr_len <= 0x400) or fv_off + hdr_len > limit:
+            return None
+        return hdr_len, attrs
+
+    @staticmethod
     def _file_alignment(attrs_f: int) -> int:
         """Start alignment of a file, from the FFS attribute bits (PI spec, FFS attributes).
 
@@ -340,9 +357,11 @@ class UEFIPatcher:
                             node.kind = "sections"
                             node.children = kids
                         else:
+                            fv_params = self._fv_header_params(node.data, 0, len(node.data))
                             fv_files = self.parse_fv_files(
-                                node.data, 0, len(node.data), 0x48, 0, child_storage
-                            )
+                                node.data, 0, len(node.data),
+                                fv_params[0], fv_params[1], child_storage,
+                            ) if fv_params else []
                             if fv_files:
                                 node.kind = "fv"
                                 node.children = fv_files
@@ -366,7 +385,13 @@ class UEFIPatcher:
                     node.kind = "unknown"
             elif stype == SEC_FV_IMAGE:
                 node.kind = "fv"
-                node.children = self.parse_fv_files(buf, body_off, size - hdr, 0x48, 0, storage)
+                fv_params = self._fv_header_params(buf, body_off, off + size)
+                node.children = self.parse_fv_files(
+                    buf, body_off, size - hdr,
+                    fv_params[0] if fv_params else 0x48,
+                    fv_params[1] if fv_params else 0,
+                    storage,
+                )
             out.append(node)
             off = _align(off + size, 4)
         return out
@@ -425,10 +450,17 @@ class UEFIPatcher:
         """Yield (buffer, offset, length, file, storage_owner) patch targets.
 
         storage_owner is the SectionNode owning the buffer (None = image/file)."""
+        yield from self._regions_from_files(list(self.iter_files(image)), image, guid, scope)
+
+    def _regions_from_files(self, files, image: bytearray, guid: str, scope: int):
+        """Same as _region_for_scope but over an already-parsed file list.
+
+        apply() must reuse ONE parse for patching + splicing: node identity
+        (id() of SectionNode.data) is how dirty containers are tracked."""
         if guid == GLOBAL_GUID and scope == 0:
             yield (image, 0, len(image), None, None)
             return
-        for f in self.iter_files(image):
+        for f in files:
             if f.guid != guid:
                 continue
             base_buf = self._buffer_for(f, image)
@@ -487,12 +519,24 @@ class UEFIPatcher:
         report = {"applied": [], "messages": [], "success": True}
         unmatched = []
 
+        # ONE parse reused for patching and splicing (node identity matters)
+        parsed_files = list(self.iter_files(image))
+        region_cache = {}
+
+        def regions_for(guid, scope):
+            key = (guid, scope)
+            if key not in region_cache:
+                region_cache[key] = list(
+                    self._regions_from_files(parsed_files, image, guid, scope)
+                )
+            return region_cache[key]
+
         for g in self.groups:
             if g["key"] not in wanted:
                 continue
             hits = 0
             for guid, scope, ops in g["lines"]:
-                for buf, off, length, fnode, owner in self._region_for_scope(image, guid, scope):
+                for buf, off, length, fnode, owner in regions_for(guid, scope):
                     for fb, rb in ops:
                         idx = 0
                         while True:
@@ -523,10 +567,15 @@ class UEFIPatcher:
         # re-encode dirty LZMA containers and splice their files back
         for fnode in list(dirty_files):
             if fnode.storage is not None:
-                raise UEFIPatchError(
-                    "patched file lives inside a compressed container; "
-                    "single-level LZMA patching is supported"
-                )
+                outer = self._outer_file_for_storage(parsed_files, fnode.storage)
+                if outer is None:
+                    raise UEFIPatchError(
+                        "patched file lives inside a compressed container whose "
+                        "top-level owner could not be resolved"
+                    )
+                dirty_files.discard(fnode)
+                dirty_files.add(outer)
+        for fnode in list(dirty_files):
             spliced = False
             for sec in fnode.sections:
                 if id(sec.data) in dirty_storages:
@@ -566,6 +615,15 @@ class UEFIPatcher:
     # ------------------------------------------------------------------ #
     #  rebuild helpers                                                   #
     # ------------------------------------------------------------------ #
+
+    def _outer_file_for_storage(self, files, storage: SectionNode):
+        """Top-level FFS file (storage is None) whose sections contain `storage`."""
+        for f in files:
+            if f.storage is None:
+                for n in self._walk_nodes(f.sections):
+                    if n is storage:
+                        return f
+        return None
 
     def _refresh_file_checksums(self, image: bytearray, fnode: FileNode):
         buf = self._buffer_for(fnode, image)
