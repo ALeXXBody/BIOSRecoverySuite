@@ -7,6 +7,13 @@ on:
   pull_request:
     branches: [main]
 
+# main + tag pushes land together; 8 parallel jobs (2x4 matrix) contend for
+# the small macOS runner pool and queue for minutes. One run at a time:
+# the newer push cancels the older (the tag run is the one that publishes).
+concurrency:
+  group: ci
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
