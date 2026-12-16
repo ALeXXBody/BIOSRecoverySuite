@@ -1308,6 +1308,11 @@ class UEFIPatcher:
         "H2OFormBrowserDxe",
         "SetupUtilityApp",
         "LenovoSetupConfigurationDxe",
+        "LenovoCertAuthDxe",
+        "LenovoSvpManagerDxe",
+        "LenovoSvpManagerSmm",
+        "LenovoPasswordCp",
+        "LenovoCryptService",
     ]
     TAMPER_MARKER = bytes.fromhex("4C4E564242534543FB")  # LNVBBSEC + FB
     TAMPER_PATCHED = bytes.fromhex("4C4E564242534543FF")  # LNVBBSEC + FF

@@ -389,8 +389,10 @@ def apply_unlock_patch(input_path: str, output_path: Optional[str] = None) -> Un
     report.output_path = output_path
     report.messages.append(
         f"Patched image written to {output_path} ({diffs} bytes changed). "
-        "Next: flash the patched image, expect POST error 0177, boot with U1, "
-        "generate the QR/LogonRequest.txt, send it to the unlock-code service, "
-        "type the code, then restore SN/MTM/UUID with U1."
+        "Next: flash the patched image, expect POST error 0177, boot with U1 "
+        "for the QR/unlock screen. With the accept-any-code patch applied "
+        "(Lenovo Unlock tab: Prepare Full Unlock) pressing Enter clears the "
+        "SVP; otherwise decode the LogonRequest via a code service. Either "
+        "way, restore SN/MTM/UUID with U1 afterwards."
     )
     return report

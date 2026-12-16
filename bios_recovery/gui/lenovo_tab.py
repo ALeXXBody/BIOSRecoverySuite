@@ -27,7 +27,11 @@ from PySide6.QtWidgets import (
 )
 
 from bios_recovery.gui.outputs import confirm_overwrite, derived_path
+from bios_recovery.core.rebuild_verify import describe, verify_rebuild
+from bios_recovery.platforms.intel.me.thinkshield_unlock import apply_unlock_patch
 from bios_recovery.platforms.intel.uefi_patcher import UEFIPatcher, UEFIPatchError
+
+MEC17XX_PATCH_GROUPS = ["mec17xx_accept_any_unlock_code", "xx40_plus_tamper_fix"]
 
 
 def _run_inline(task, on_done, button=None):
@@ -51,6 +55,32 @@ class LenovoTab(QWidget):
         layout = QVBoxLayout(self)
 
         layout.addWidget(QLabel("Works on the file loaded in the header (File > Open)."))
+
+        # ---- ThinkShield MEC17xx unlock -------------------------------
+        ts_group = QGroupBox(
+            "ThinkShield MEC17xx Unlock (X13 Gen4 / T14 Gen3+ / P14s+P16s Gen3+ / T16 Gen2)"
+        )
+        ts_layout = QVBoxLayout(ts_group)
+        ts_layout.addWidget(
+            QLabel(
+                "Two steps, both offline:\n"
+                "1. ThinkShield patch: delete KEK, inject the 5 certificate variables\n"
+                "    -> machine boots to POST 0177 (expected; identity data reads invalid)\n"
+                "2. Accept-any-code patch: the QR/unlock screen accepts ANY input\n"
+                "    -> boot with the U1 dongle, press Enter, SVP cleared.\n"
+                "Afterwards restore SN/MTM/UUID with the U1 tool."
+            )
+        )
+        ts_btn_row = QHBoxLayout()
+        self.thinkshield_btn = QPushButton("1) Apply ThinkShield Patch Only")
+        self.thinkshield_btn.clicked.connect(self.apply_thinkshield)
+        ts_btn_row.addWidget(self.thinkshield_btn)
+        self.mec17xx_btn = QPushButton("2) Prepare Full Unlock (patch + verify)")
+        self.mec17xx_btn.clicked.connect(self.prepare_mec17xx_unlock)
+        ts_btn_row.addWidget(self.mec17xx_btn)
+        ts_btn_row.addStretch(1)
+        ts_layout.addLayout(ts_btn_row)
+        layout.addWidget(ts_group)
 
         # ---- detection -----------------------------------------------
         self.detect_btn = QPushButton("Detect Lenovo Features")
@@ -197,6 +227,114 @@ class LenovoTab(QWidget):
                 f"driver: {d['name']} (ascii x{d['ascii_hits']}, utf16 x{d['utf16_hits']})"
             )
         self.detect_text.setPlainText("\n".join(lines) or "No Lenovo markers found.")
+
+    # ---- ThinkShield MEC17xx unlock ------------------------------------
+
+    def apply_thinkshield(self):
+        if not self._require_file():
+            return
+        out = derived_path(self.current_dump, "_thinkshield.bin")
+        if not confirm_overwrite(self, out):
+            return
+        path = self.current_dump
+
+        def task():
+            return apply_unlock_patch(path, out)
+
+        self._run_task(task, self._thinkshield_done, button=self.thinkshield_btn)
+
+    def _thinkshield_done(self, report):
+        if report.status != "success":
+            msgs = "\n".join(f"  {m}" for m in report.messages)
+            QMessageBox.critical(
+                self,
+                "ThinkShield Patch Failed",
+                f"Status: {report.status}\n{msgs}",
+            )
+            self._log(f"ThinkShield patch failed: {report.status}")
+            return
+        self._log(f"ThinkShield patch applied -> {report.output_path}")
+        for m in report.messages:
+            self._log(f"  {m}")
+        QMessageBox.information(
+            self,
+            "ThinkShield Patch Applied",
+            f"Output: {report.output_path}\n\n"
+            "Flash it and boot: POST 0177 is expected.\n"
+            "Then boot with the U1 dongle for the QR/unlock screen.\n\n"
+            "Tip: 'Prepare Full Unlock' also applies the accept-any-code patch,\n"
+            "which removes the need for an external code service.",
+        )
+
+    def prepare_mec17xx_unlock(self):
+        if not self._require_file():
+            return
+        out = derived_path(self.current_dump, "_unlock_ready.bin")
+        if not confirm_overwrite(self, out):
+            return
+        path = self.current_dump
+
+        def task():
+            step1 = out + ".thinkshield"
+            try:
+                r1 = apply_unlock_patch(path, step1)
+                if r1.status != "success":
+                    return {"error": f"ThinkShield patch failed: {r1.status}", "msgs": r1.messages}
+                rep = self.patcher.apply(
+                    step1, out, group_keys=MEC17XX_PATCH_GROUPS
+                )
+                if not rep.get("output_path"):
+                    return {
+                        "error": "the accept-any patch found no targets (unsupported build?)",
+                        "msgs": rep.get("messages", []),
+                    }
+                vr = verify_rebuild(path, out, allow=("bios", "me"))
+                return {"think": r1, "patches": rep, "verify": vr, "output": out}
+            finally:
+                if os.path.exists(step1):
+                    os.remove(step1)
+
+        self._run_task(task, self._mec17xx_done, button=self.mec17xx_btn)
+
+    def _mec17xx_done(self, result):
+        if "error" in result:
+            for m in result.get("msgs", []):
+                self._log(f"  {m}")
+            QMessageBox.critical(self, "MEC17xx Unlock Failed", result["error"])
+            return
+        vr = result["verify"]
+        out = result["output"]
+        self._log(f"MEC17xx unlock prepared -> {out}")
+        for m in result["think"].messages:
+            self._log(f"  {m}")
+        for msg in result["patches"].get("messages", []):
+            self._log(f"  {msg}")
+        for line in describe(vr):
+            self._log(f"  {line}")
+        if not vr.accepted:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+            QMessageBox.critical(
+                self,
+                "Region Check Refused",
+                "The rebuilt image failed the region check (changes outside the\n"
+                "allowed regions). The output file was deleted; nothing to flash.",
+            )
+            return
+        QMessageBox.information(
+            self,
+            "Unlock Image Ready",
+            f"Output: {out}\n\n"
+            "Bench procedure (all offline):\n"
+            "1. Flash BOTH chips from this image (verify each read-back).\n"
+            "2. Boot: POST 0177 is expected.\n"
+            "3. Power off, boot with the U1 dongle.\n"
+            "4. On the QR/unlock screen press Enter (any input is accepted).\n"
+            "5. Restore SN/MTM/UUID with the U1 tool.\n\n"
+            "Keep the original dump: re-flashing it restores the machine\nto its previous state at any time.",
+        )
 
     # ---- pattern patches -------------------------------------------------
 
