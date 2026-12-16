@@ -1,5 +1,7 @@
 """ME Region page: inspect, clean, repair and verify the loaded image on one page."""
 
+import pathlib
+
 import pytest
 
 from tests.fixture_builder import build_intel_ifd_image
@@ -199,13 +201,26 @@ def test_audit_removed_duplicates(qapp):
     assert "Capsule → Flashable Image" in repair_buttons
 
 
-def _clean_me_blob(version: str, size: int = 0x3FF000) -> bytes:
-    """A minimal ME image: a partition table and one manifest carrying `version`."""
+def _clean_me_blob(version: str, image_path=None, size: int = 0x3FF000) -> bytes:
+    """A minimal ME image the injector accepts: the FPT (header + rows) is cloned
+    from the target's ME region so the layout precondition passes, plus one
+    manifest carrying `version`."""
     import struct
 
     blob = bytearray(b"\xff" * size)
     blob[0x10:0x14] = b"$FPT"
     struct.pack_into("<I", blob, 0x14, 1)
+    if image_path is not None:
+        from bios_recovery.engines.bios_analyzer import BiosAnalyzer
+
+        result = BiosAnalyzer().analyze(str(image_path))
+        me = next(r for r in result.regions if r.region_type.name == "INTEL_ME")
+        region = pathlib.Path(image_path).read_bytes()[me.offset : me.offset + me.size]
+        pos = region.find(b"$FPT")
+        if pos >= 0:
+            n = int.from_bytes(region[pos + 4 : pos + 8], "little")
+            if 1 <= n <= 64:
+                blob[pos : pos + 0x20 + n * 0x20] = region[pos : pos + 0x20 + n * 0x20]
     tag = 0x5000
     blob[tag : tag + 4] = b"$MN2"
     major, minor, hotfix, build = (int(p) for p in version.split("."))
@@ -235,10 +250,12 @@ def test_inject_uses_the_library_image_for_this_version(qapp, tmp_path, monkeypa
     from bios_recovery.core import user_library as lib
 
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    # a refusal must fail the assertions below, not hang on a modal dialog
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: None)
 
     img, version = _loaded_image_and_version(tmp_path)
     clean = tmp_path / "clean.bin"
-    clean.write_bytes(_clean_me_blob(version))
+    clean.write_bytes(_clean_me_blob(version, image_path=img))
     lib.import_files([str(clean)], "firmware")
 
     page = _page(img)
@@ -255,7 +272,7 @@ def test_inject_asks_for_a_file_and_adds_it_to_the_library(qapp, tmp_path, monke
 
     img, version = _loaded_image_and_version(tmp_path)
     clean = tmp_path / "clean.bin"
-    clean.write_bytes(_clean_me_blob(version))
+    clean.write_bytes(_clean_me_blob(version, image_path=img))
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(clean), ""))
 
     page = _page(img)
@@ -276,7 +293,7 @@ def test_inject_keeps_a_wrong_version_in_the_library_but_does_not_use_it(
     img, version = _loaded_image_and_version(tmp_path)
     other = "9.0.0.1000" if not version.startswith("9.") else "10.0.0.1000"
     clean = tmp_path / "other.bin"
-    clean.write_bytes(_clean_me_blob(other))
+    clean.write_bytes(_clean_me_blob(other, image_path=img))
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(clean), ""))
 
     page = _page(img)
