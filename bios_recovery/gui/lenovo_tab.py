@@ -328,7 +328,10 @@ class LenovoTab(QWidget):
             "Unlock Image Ready",
             f"Output: {out}\n\n"
             "Bench procedure (all offline):\n"
-            "1. Flash BOTH chips from this image (verify each read-back).\n"
+            "1. Flash the main BIOS SPI (the chip holding the descriptor,\n"
+            "    ME and BIOS regions - on X13 Gen 4 the 64 MB W25B512) with\n"
+            "    this image, and verify the read-back byte-for-byte.\n"
+            "    Leave any secondary SPI (e.g. W25B128) untouched.\n"
             "2. Boot: POST 0177 is expected.\n"
             "3. Power off, boot with the U1 dongle.\n"
             "4. On the QR/unlock screen press Enter (any input is accepted).\n"
