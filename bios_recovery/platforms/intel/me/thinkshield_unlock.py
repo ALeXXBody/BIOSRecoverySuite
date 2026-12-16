@@ -254,6 +254,110 @@ def _generate_certificates() -> tuple[dict[str, bytes], Optional[bytes]]:
     return certs, ca_private_pem
 
 
+SVP_CONFIG_GUID_LE = bytes.fromhex("8f80c1a24f0dc94ca619d1e641d39d49")
+
+
+def clear_svp_state(input_path: str, output_path: Optional[str] = None) -> UnlockPatchReport:
+    """Clear the supervisor-password-installed flag in LenovoSecurityConfig.
+
+    LenovoSvpManagerSmm reads the LenovoSecurityConfig variable and treats
+    data[0x12] == 1 as "supervisor password installed". Both live copies
+    (main + redundant) of this variable carry the flag; flipping it to 0
+    makes the BIOS treat the SVP as not set (no password prompt).
+
+    The variable's record format: 36-byte header (aa55, state 0x3F, attrs,
+    key index, NameSize, DataSize, GUID A2C1808F-0D4F-4CC9-A619-D1E641D39D49),
+    the UTF-16 name, then the data blob. No per-record HMAC, so an in-place
+    byte edit is safe.
+    """
+    report = UnlockPatchReport(status="error")
+    if not os.path.isfile(input_path):
+        report.messages.append(f"File not found: {input_path}")
+        return report
+    try:
+        ensure_distinct(input_path, output_path)
+    except SameFileError as exc:
+        report.messages.append(str(exc))
+        return report
+
+    if output_path is None:
+        base = os.path.splitext(input_path)[0]
+        output_path = base + "_svpclear.bin"
+
+    with open(input_path, "rb") as f:
+        data = bytearray(f.read())
+    original_len = len(data)
+
+    expected_name = "LenovoSecurityConfig".encode("utf-16le") + b"\x00\x00"
+    idx = 0
+    changed = []
+    skipped = []
+    while True:
+        i = data.find(SVP_CONFIG_GUID_LE, idx)
+        if i < 0:
+            break
+        idx = i + 1
+        hdr = i - 20
+        if hdr < 0 or data[hdr : hdr + 2] != b"\xaa\x55":
+            continue
+        if data[hdr + 2] != 0x3F:  # only live records
+            skipped.append(hdr)
+            continue
+        namesize = int.from_bytes(data[hdr + 12 : hdr + 16], "little")
+        datasize = int.from_bytes(data[hdr + 16 : hdr + 20], "little")
+        name_off = hdr + 36
+        if namesize != len(expected_name) or data[name_off : name_off + namesize] != expected_name:
+            continue
+        if datasize < 0x13:
+            continue
+        flag_off = name_off + namesize + 0x12
+        if flag_off >= original_len:
+            continue
+        if data[flag_off] == 0x01:
+            data[flag_off] = 0x00
+            changed.append(flag_off)
+            report.messages.append(
+                f"Cleared SVP-installed flag at 0x{flag_off:X} (LenovoSecurityConfig)"
+            )
+        else:
+            report.messages.append(
+                f"Flag at 0x{flag_off:X} is already 0x{data[flag_off]:02X}; left as-is"
+            )
+
+    if not changed:
+        report.status = "already_patched"
+        report.messages.append(
+            "No live LenovoSecurityConfig record with SVP flag 0x01 was found; "
+            "nothing written"
+        )
+        return report
+
+    if len(data) != original_len:
+        report.messages.append("Image size changed; refusing to write")
+        return report
+
+    try:
+        write_file_atomic(output_path, data)
+    except Exception as exc:
+        report.messages.append(f"Failed to write output: {exc}")
+        return report
+
+    with open(input_path, "rb") as f:
+        original = f.read()
+    report.byte_diffs = sum(
+        1 for i in range(min(len(original), len(data))) if original[i] != data[i]
+    )
+    report.status = "success"
+    report.output_path = output_path
+    report.messages.append(
+        f"Patched image written to {output_path} ({report.byte_diffs} bytes changed). "
+        "Flash it: the machine boots normally and BIOS Setup (F1) should open "
+        "without a password prompt. Check SN/MTM/UUID in Setup and restore "
+        "them with U1 only if they were cleared."
+    )
+    return report
+
+
 def decode_logon_request(request_data: bytes, private_key_pem: bytes) -> str:
     """Decode a LogonRequest into the 16-digit unlock code.
 

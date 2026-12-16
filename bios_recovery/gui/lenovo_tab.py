@@ -30,6 +30,7 @@ from bios_recovery.core.rebuild_verify import describe, verify_rebuild
 from bios_recovery.gui.outputs import confirm_overwrite, derived_path
 from bios_recovery.platforms.intel.me.thinkshield_unlock import (
     apply_unlock_patch,
+    clear_svp_state,
     decode_logon_request,
 )
 from bios_recovery.platforms.intel.uefi_patcher import UEFIPatcher, UEFIPatchError
@@ -80,6 +81,9 @@ class LenovoTab(QWidget):
         self.decode_btn = QPushButton("Decode Unlock Code from LogonRequest...")
         self.decode_btn.clicked.connect(self.decode_logon_request_ui)
         ts_btn_row.addWidget(self.decode_btn)
+        self.svpclear_btn = QPushButton("Clear SVP State Flag Only")
+        self.svpclear_btn.clicked.connect(self.apply_svp_clear)
+        ts_btn_row.addWidget(self.svpclear_btn)
         ts_btn_row.addStretch(1)
         ts_layout.addLayout(ts_btn_row)
 
@@ -247,41 +251,96 @@ class LenovoTab(QWidget):
     def apply_thinkshield(self):
         if not self._require_file():
             return
-        out = derived_path(self.current_dump, "_thinkshield.bin")
+        out = derived_path(self.current_dump, "_unlock_ready.bin")
         if not confirm_overwrite(self, out):
             return
         path = self.current_dump
 
         def task():
-            return apply_unlock_patch(path, out)
+            step1 = out + ".thinkshield"
+            try:
+                r1 = apply_unlock_patch(path, step1)
+                if r1.status != "success":
+                    return {"error": f"ThinkShield patch failed: {r1.status}", "msgs": r1.messages}
+                r2 = clear_svp_state(step1, out)
+                if r2.status != "success":
+                    # SVP flag clear is optional; deliver the ThinkShield-only image
+                    os.replace(step1, out)
+                return {"think": r1, "svp": r2 if r2.status == "success" else None,
+                        "output": out}
+            finally:
+                if os.path.exists(step1):
+                    os.remove(step1)
 
         self._run_task(task, self._thinkshield_done, button=self.thinkshield_btn)
 
-    def _thinkshield_done(self, report):
-        if report.status != "success":
+    def apply_svp_clear(self):
+        if not self._require_file():
+            return
+        out = derived_path(self.current_dump, "_svpclear.bin")
+        if not confirm_overwrite(self, out):
+            return
+        path = self.current_dump
+
+        def task():
+            return clear_svp_state(path, out)
+
+        self._run_task(task, self._svpclear_done, button=self.svpclear_btn)
+
+    def _svpclear_done(self, report):
+        if report.status not in ("success", "already_patched"):
             msgs = "\n".join(f"  {m}" for m in report.messages)
             QMessageBox.critical(
-                self,
-                "ThinkShield Patch Failed",
-                f"Status: {report.status}\n{msgs}",
+                self, "SVP State Clear Failed", f"Status: {report.status}\n{msgs}"
             )
-            self._log(f"ThinkShield patch failed: {report.status}")
             return
-        self._log(f"ThinkShield patch applied -> {report.output_path}")
+        self._log(f"SVP state clear -> {report.output_path} ({report.status})")
         for m in report.messages:
             self._log(f"  {m}")
         QMessageBox.information(
             self,
-            "Unlock Image Ready",
+            "SVP State Cleared",
             f"Output: {report.output_path}\n\n"
+            "Flash the chip, boot, and press F1: Setup should open without a\n"
+            "password prompt. Check SN/MTM/UUID in Setup and restore them\n"
+            "with U1 only if they were cleared.",
+        )
+
+    def _thinkshield_done(self, result):
+        if "error" in result:
+            msgs = "\n".join(f"  {m}" for m in result.get("msgs", []))
+            QMessageBox.critical(
+                self,
+                "ThinkShield Patch Failed",
+                f"{result['error']}\n{msgs}",
+            )
+            self._log(f"ThinkShield patch failed: {result['error']}")
+            return
+        out = result.get("output")
+        self._log(f"Unlock image prepared -> {out}")
+        for m in result["think"].messages:
+            self._log(f"  {m}")
+        svp = result.get("svp")
+        if svp is not None:
+            for m in svp.messages:
+                self._log(f"  {m}")
+        else:
+            self._log("  SVP flag clear: no live LenovoSecurityConfig record; "
+                      "image kept ThinkShield-only")
+        if result.get("step1_kept"):
+            self._log("  SVP flag clear skipped; delivering the ThinkShield-only image")
+        QMessageBox.information(
+            self,
+            "Unlock Image Ready",
+            f"Output: {out}\n\n"
             "Bench procedure (all offline):\n"
             "1. Flash the chip from this image (verify each read-back).\n"
-            "2. Boot: POST 0177 is expected.\n"
-            "3. Power off, boot with the U1 dongle.\n"
-            "4. Save LogonRequest.txt to a USB key.\n"
-            "5. Decode Unlock Code from LogonRequest (button above) using\n"
-            "    the saved private key -> type the 16-digit code.\n"
-            "6. Restore SN/MTM/UUID with the U1 tool.\n\n"
+            "2. Boot: normal boot is expected (some builds may show POST 0177).\n"
+            "3. If the unlock screen appears: save LogonRequest.txt, decode\n"
+            "    it with the saved key (button above), type the 16-digit code.\n"
+            "4. If it boots normally: press F1 - Setup should open without a\n"
+            "    password prompt.\n"
+            "5. Check SN/MTM/UUID in Setup; restore with U1 only if cleared.\n\n"
             "Keep the original dump: re-flashing it restores the machine\n"
             "to its previous state at any time.",
         )

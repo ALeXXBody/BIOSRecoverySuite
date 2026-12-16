@@ -8,7 +8,7 @@ output to the proven-working format is the safer default.
 """
 
 import binascii
-import struct as _struct
+import struct
 
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import padding as _padding
@@ -16,7 +16,9 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from cryptography.x509.oid import NameOID
 
 from bios_recovery.platforms.intel.me.thinkshield_unlock import (
+    SVP_CONFIG_GUID_LE,
     _generate_certificates,
+    clear_svp_state,
     decode_logon_request,
 )
 
@@ -69,7 +71,7 @@ def test_lenovo_ca_is_4096_bit_and_per_machine_1024_bit():
 def _make_request(code: str) -> bytes:
     req = bytearray(b"\xff" * 0x33)
     req[0:4] = b"CBBR"
-    _struct.pack_into("<I", req, 4, 0x33)
+    struct.pack_into("<I", req, 4, 0x33)
     req[8] = 1
     req[0x23:0x33] = code.encode()
     return bytes(req)
@@ -113,3 +115,57 @@ def test_decode_refuses_wrong_key_and_garbage():
         raise AssertionError("decoded garbage")
     except ValueError:
         pass
+
+
+# ---------------------------------------------------------------------------
+# clear_svp_state: LenovoSecurityConfig data[0x12] = 1 -> 0 (both live copies)
+# ---------------------------------------------------------------------------
+
+def _make_svp_record(flag: int) -> bytes:
+    name = "LenovoSecurityConfig".encode("utf-16le") + b"\x00\x00"  # 42 bytes
+    data = bytearray(139)
+    data[0x12] = flag
+    hdr = bytearray(36)
+    hdr[0:2] = b"\xaa\x55"
+    hdr[2] = 0x3F
+    struct.pack_into("<I", hdr, 4, 0x8C)
+    struct.pack_into("<I", hdr, 8, 7)
+    struct.pack_into("<I", hdr, 12, len(name))
+    struct.pack_into("<I", hdr, 16, len(data))
+    hdr[20:36] = SVP_CONFIG_GUID_LE
+    return bytes(hdr) + name + bytes(data)
+
+
+def test_clear_svp_state_flips_both_live_copies(tmp_path):
+    src = tmp_path / "dump.bin"
+    img = bytearray(b"\xff" * 0x1000)
+    rec = _make_svp_record(1)
+    img[0x100:0x100 + len(rec)] = rec          # main
+    img[0x400:0x400 + len(rec)] = rec          # backup
+    src.write_bytes(bytes(img))
+
+    out = tmp_path / "out.bin"
+    r = clear_svp_state(str(src), str(out))
+    assert r.status == "success"
+    patched = out.read_bytes()
+    # both flag bytes flipped 0x01 -> 0x00, nothing else changed
+    assert patched[0x100 + 78 + 0x12] == 0x00
+    assert patched[0x400 + 78 + 0x12] == 0x00
+    assert sum(a != b for a, b in zip(bytes(img), patched)) == 2
+
+
+def test_clear_svp_state_is_idempotent_and_skips_dead_records(tmp_path):
+    src = tmp_path / "dump.bin"
+    img = bytearray(b"\xff" * 0x1000)
+    live = _make_svp_record(0)   # flag already 0
+    dead = bytearray(_make_svp_record(1))
+    dead[2] = 0x3D               # deleted record: must be skipped
+    img[0x100:0x100 + len(live)] = live
+    img[0x400:0x400 + len(dead)] = bytes(dead)
+    src.write_bytes(bytes(img))
+
+    out = tmp_path / "out.bin"
+    r = clear_svp_state(str(src), str(out))
+    assert r.status == "already_patched"
+    assert not out.exists()
+    assert out.with_name(out.stem + "_svpclear.bin").exists() is False
