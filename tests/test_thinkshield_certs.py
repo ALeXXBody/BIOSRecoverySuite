@@ -7,10 +7,17 @@ OpenSSL's PEM parser inside LenovoCertAuthDxe accepts both, but byte-faithful
 output to the proven-working format is the safer default.
 """
 
+import binascii
+import struct as _struct
+
 from cryptography import x509
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from cryptography.x509.oid import NameOID
 
-from bios_recovery.platforms.intel.me.thinkshield_unlock import _generate_certificates
+from bios_recovery.platforms.intel.me.thinkshield_unlock import (
+    _generate_certificates,
+    decode_logon_request,
+)
 
 EXPECTED_VARS = {
     "LenovoBiosCertificate",
@@ -22,28 +29,88 @@ EXPECTED_VARS = {
 
 
 def test_all_five_certificate_variables_are_generated():
-    certs = _generate_certificates()
+    certs, _key = _generate_certificates()
     assert set(certs) == EXPECTED_VARS
     assert certs["LenovoBiosCertificate"] == certs["LenovoBiosCertificateBackup"]
 
 
 def test_certificates_are_valid_x509_pem_with_lf_line_endings():
-    certs = _generate_certificates()
+    certs, key_pem = _generate_certificates()
     for name, pem in certs.items():
         assert pem.startswith(b"-----BEGIN CERTIFICATE-----\n"), name
         assert pem.endswith(b"-----END CERTIFICATE-----\n"), name
         assert b"\r" not in pem  # LF line endings, like the reference images
         cert = x509.load_pem_x509_certificate(pem)  # would raise on garbage
         assert cert.subject == cert.issuer  # self-signed
-        assert cert.public_key().key_size in (1024, 2048)
+        assert cert.public_key().key_size in (1024, 4096)
 
 
-def test_lenovo_ca_is_2048_bit_and_per_machine_1024_bit():
-    certs = _generate_certificates()
+def test_lenovo_ca_is_4096_bit_and_per_machine_1024_bit():
+    certs, key_pem = _generate_certificates()
     ca = x509.load_pem_x509_certificate(certs["LenovoBiosCertificate"])
     assert ca.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == "Lenovo"
-    assert ca.public_key().key_size == 2048
+    assert ca.public_key().key_size == 4096  # machine encrypts 512-byte requests
     for var in ("LNV_CER_0", "LNV_CER_1", "Security_Key_certificate"):
         c = x509.load_pem_x509_certificate(certs[var])
         assert c.public_key().key_size == 1024
         assert c.subject != ca.subject  # per-machine, not the CA
+    # the returned private key is the CA's decode key
+    priv = load_pem_private_key(key_pem, password=None)
+    assert priv.public_key().public_numbers() == ca.public_key().public_numbers()
+
+
+# ---------------------------------------------------------------------------
+# decode_logon_request: the machine encrypts the CBBR request (16-digit code
+# at plaintext offset 0x23) with the injected CA's public key
+# ---------------------------------------------------------------------------
+
+from cryptography.hazmat.primitives.asymmetric import padding as _padding
+
+
+def _make_request(code: str) -> bytes:
+    req = bytearray(b"\xff" * 0x33)
+    req[0:4] = b"CBBR"
+    _struct.pack_into("<I", req, 4, 0x33)
+    req[8] = 1
+    req[0x23:0x33] = code.encode()
+    return bytes(req)
+
+
+def test_decode_logon_request_roundtrip_hex_and_raw():
+    import secrets as _secrets
+
+    certs, key_pem = _generate_certificates()
+    pub = x509.load_pem_x509_certificate(certs["LenovoBiosCertificate"]).public_key()
+    code = "".join(_secrets.choice("0123456789") for _ in range(16))
+    ct = pub.encrypt(_make_request(code), _padding.PKCS1v15())
+    assert len(ct) == 512  # RSA-4096: matches the reference flow's request size
+
+    hex_text = binascii.hexlify(ct).decode().upper()
+    assert decode_logon_request(hex_text.encode(), key_pem) == code
+    assert decode_logon_request(ct, key_pem) == code
+
+    # LogonRequest.txt as saved by a text editor: lowercase, 64-char lines
+    wrapped = "\r\n".join(hex_text[i : i + 64] for i in range(0, len(hex_text), 64)).lower()
+    assert decode_logon_request(wrapped.encode(), key_pem) == code
+
+
+def test_decode_refuses_wrong_key_and_garbage():
+    import secrets as _secrets
+
+    certs, key_pem = _generate_certificates()
+    other_certs, other_key = _generate_certificates()
+    pub = x509.load_pem_x509_certificate(certs["LenovoBiosCertificate"]).public_key()
+    code = "".join(_secrets.choice("0123456789") for _ in range(16))
+    ct = pub.encrypt(_make_request(code), _padding.PKCS1v15())
+
+    for bad in (other_key, b"not a key"):
+        try:
+            decode_logon_request(ct, bad)
+            raise AssertionError("decoded with a wrong key")
+        except ValueError:
+            pass
+    try:
+        decode_logon_request(b"garbage input", key_pem)
+        raise AssertionError("decoded garbage")
+    except ValueError:
+        pass

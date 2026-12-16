@@ -28,7 +28,10 @@ from PySide6.QtWidgets import (
 
 from bios_recovery.core.rebuild_verify import describe, verify_rebuild
 from bios_recovery.gui.outputs import confirm_overwrite, derived_path
-from bios_recovery.platforms.intel.me.thinkshield_unlock import apply_unlock_patch
+from bios_recovery.platforms.intel.me.thinkshield_unlock import (
+    apply_unlock_patch,
+    decode_logon_request,
+)
 from bios_recovery.platforms.intel.uefi_patcher import UEFIPatcher, UEFIPatchError
 
 MEC17XX_PATCH_GROUPS = ["mec17xx_accept_any_unlock_code", "xx40_plus_tamper_fix"]
@@ -63,23 +66,34 @@ class LenovoTab(QWidget):
         ts_layout = QVBoxLayout(ts_group)
         ts_layout.addWidget(
             QLabel(
-                "Two steps, both offline:\n"
-                "1. ThinkShield patch: delete KEK, inject the 5 certificate variables\n"
-                "    -> machine boots to POST 0177 (expected; identity data reads invalid)\n"
-                "2. Accept-any-code patch: the QR/unlock screen accepts ANY input\n"
-                "    -> boot with the U1 dongle, press Enter, SVP cleared.\n"
-                "Afterwards restore SN/MTM/UUID with the U1 tool."
+                "All offline:\n"
+                "1. Prepare the unlock image (NVRAM patch; keeps a private decode key)\n"
+                "2. Flash it -> POST 0177 -> boot with the U1 dongle -> save LogonRequest.txt\n"
+                "3. Decode Unlock Code with the saved key -> type the 16-digit code\n"
+                "4. Restore SN/MTM/UUID with the U1 tool"
             )
         )
         ts_btn_row = QHBoxLayout()
-        self.thinkshield_btn = QPushButton("1) Apply ThinkShield Patch Only")
+        self.thinkshield_btn = QPushButton("Prepare Unlock Image (recommended)")
         self.thinkshield_btn.clicked.connect(self.apply_thinkshield)
         ts_btn_row.addWidget(self.thinkshield_btn)
-        self.mec17xx_btn = QPushButton("2) Prepare Full Unlock (patch + verify)")
-        self.mec17xx_btn.clicked.connect(self.prepare_mec17xx_unlock)
-        ts_btn_row.addWidget(self.mec17xx_btn)
+        self.decode_btn = QPushButton("Decode Unlock Code from LogonRequest...")
+        self.decode_btn.clicked.connect(self.decode_logon_request_ui)
+        ts_btn_row.addWidget(self.decode_btn)
         ts_btn_row.addStretch(1)
         ts_layout.addLayout(ts_btn_row)
+
+        self.body_patch_chk = QCheckBox(
+            "Experimental: also patch the BIOS body to accept any code "
+            "(some machines refuse to boot a modified body - test with your own risk)"
+        )
+        self.body_patch_chk.setChecked(False)
+        ts_layout.addWidget(self.body_patch_chk)
+        self.body_chain_btn = QPushButton("Experimental: NVRAM + body patch + verify")
+        self.body_chain_btn.setEnabled(False)
+        self.body_chain_btn.clicked.connect(self.prepare_mec17xx_unlock)
+        self.body_patch_chk.toggled.connect(self.body_chain_btn.setEnabled)
+        ts_layout.addWidget(self.body_chain_btn)
         layout.addWidget(ts_group)
 
         # ---- detection -----------------------------------------------
@@ -258,15 +272,56 @@ class LenovoTab(QWidget):
             self._log(f"  {m}")
         QMessageBox.information(
             self,
-            "ThinkShield Patch Applied",
+            "Unlock Image Ready",
             f"Output: {report.output_path}\n\n"
-            "Flash it and boot: POST 0177 is expected.\n"
-            "Then boot with the U1 dongle for the QR/unlock screen.\n\n"
-            "Tip: 'Prepare Full Unlock' also applies the accept-any-code patch,\n"
-            "which removes the need for an external code service.",
+            "Bench procedure (all offline):\n"
+            "1. Flash the chip from this image (verify each read-back).\n"
+            "2. Boot: POST 0177 is expected.\n"
+            "3. Power off, boot with the U1 dongle.\n"
+            "4. Save LogonRequest.txt to a USB key.\n"
+            "5. Decode Unlock Code from LogonRequest (button above) using\n"
+            "    the saved private key -> type the 16-digit code.\n"
+            "6. Restore SN/MTM/UUID with the U1 tool.\n\n"
+            "Keep the original dump: re-flashing it restores the machine\n"
+            "to its previous state at any time.",
         )
 
+    def decode_logon_request_ui(self):
+        req_path, _ = QFileDialog.getOpenFileName(
+            self, "LogonRequest file (txt from the U1 USB key)", "", "All Files (*)"
+        )
+        if not req_path:
+            return
+        key_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Private decode key (*_cert_private_key.pem from the unlock patch)",
+            "",
+            "PEM (*.pem);;All Files (*)",
+        )
+        if not key_path:
+            return
+
+        def task():
+            with open(req_path, "rb") as f:
+                req = f.read()
+            with open(key_path, "rb") as f:
+                key = f.read()
+            return decode_logon_request(req, key)
+
+        def done(code):
+            self._log(f"Unlock code decoded: {code}")
+            QMessageBox.information(
+                self,
+                "Unlock Code",
+                f"{code}\n\n"
+                "Type this code on the machine's unlock screen within the\n"
+                "2-hour window shown there. Then restore SN/MTM/UUID with U1.",
+            )
+
+        self._run_task(task, done, button=self.decode_btn)
+
     def prepare_mec17xx_unlock(self):
+        """Experimental: ThinkShield patch + BIOS-body patches + verify."""
         if not self._require_file():
             return
         out = derived_path(self.current_dump, "_unlock_ready.bin")

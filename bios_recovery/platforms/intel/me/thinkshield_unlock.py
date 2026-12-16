@@ -192,11 +192,13 @@ def _guid_to_bytes(guid: uuid.UUID) -> bytes:
     )
 
 
-def _generate_certificates() -> dict[str, bytes]:
+def _generate_certificates() -> tuple[dict[str, bytes], Optional[bytes]]:
     """Generate the ThinkShield certificate set for a machine.
 
     Each machine gets its own per-machine certificates with CN derived from the
-    machine's serial/UUID. The LenovoBiosCertificate is a self-signed CA cert.
+    machine's serial/UUID. The LenovoBiosCertificate is a self-signed RSA-4096
+    CA cert (the machine encrypts the unlock request with its public key, so
+    the private key is the decode key — returned so the caller can persist it).
     Uses the ``cryptography`` package.
     """
     import datetime
@@ -214,7 +216,7 @@ def _generate_certificates() -> dict[str, bytes]:
     def _rand_cn(digits: int) -> str:
         return "".join(random.choice(string.digits) for _ in range(digits))
 
-    def _make_cert(cn: str, key_size: int) -> tuple[bytes, any]:
+    def _make_cert(cn: str, key_size: int) -> tuple[bytes, "rsa.RSAPrivateKey"]:
         key = rsa.generate_private_key(public_exponent=65537, key_size=key_size)
         subject = x509.Name([
             x509.NameAttribute(x509.NameOID.COMMON_NAME, cn)
@@ -235,15 +237,73 @@ def _generate_certificates() -> dict[str, bytes]:
         )
 
     certs = {}
-    # Lenovo CA (2048-bit)
-    pem, _ = _make_cert("Lenovo", 2048)
-    certs["LenovoBiosCertificate"] = pem
-    certs["LenovoBiosCertificateBackup"] = pem
+    # Lenovo CA (RSA-4096: matches the reference flow — the machine encrypts
+    # the 0x33-byte unlock request with this key's public half)
+    ca_pem, ca_key = _make_cert("Lenovo", 4096)
+    certs["LenovoBiosCertificate"] = ca_pem
+    certs["LenovoBiosCertificateBackup"] = ca_pem
     # Per-machine (1024-bit)
     for var, digits in (("LNV_CER_0", 22), ("LNV_CER_1", 20), ("Security_Key_certificate", 21)):
         pem, _ = _make_cert(_rand_cn(digits), 1024)
         certs[var] = pem
-    return certs
+    ca_private_pem = ca_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    return certs, ca_private_pem
+
+
+def decode_logon_request(request_data: bytes, private_key_pem: bytes) -> str:
+    """Decode a LogonRequest into the 16-digit unlock code.
+
+    The machine builds a 0x33-byte request (magic 'CBBR', length, type bytes,
+    24-byte device ID) and appends the 16 ASCII code digits at offset 0x23;
+    the whole request is RSA-encrypted with the public key of the injected
+    LenovoBiosCertificate and written as hex text (LogonRequest.txt).
+
+    `request_data` accepts the hex text (with optional whitespace/headers) or
+    the raw ciphertext. `private_key_pem` is the PEM saved by apply_unlock_patch.
+    Returns the 16 ASCII digits.
+
+    Raises ValueError on any structural mismatch — never a wrong-code guess.
+    """
+    import binascii
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    data = request_data
+    text = "".join(request_data.decode("ascii", "ignore").split()).upper()
+    if text.startswith("0X"):
+        text = text[2:]
+    is_hex_text = (
+        bool(text)
+        and len(text) >= 0x200
+        and len(text) % 2 == 0
+        and all(c in "0123456789ABCDEF" for c in text)
+    )
+    if is_hex_text:
+        try:
+            data = binascii.unhexlify(text)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("LogonRequest is neither raw binary nor valid hex") from exc
+
+    key = serialization.load_pem_private_key(private_key_pem, password=None)
+    try:
+        plaintext = key.decrypt(data, padding.PKCS1v15())
+    except ValueError as exc:
+        raise ValueError(f"decryption failed with the provided key ({exc})") from exc
+
+    if len(plaintext) < 0x33 or plaintext[:4] != b"CBBR":
+        raise ValueError(
+            f"decrypted payload is not a CBBR request ({len(plaintext)} bytes, "
+            f"magic {plaintext[:4]!r})"
+        )
+    code = plaintext[0x23 : 0x33].decode("ascii", "replace")
+    if len(code) != 16 or not all("0" <= c <= "9" for c in code):
+        raise ValueError(f"no 16-digit code at payload offset 0x23: {code!r}")
+    return code
 
 
 def apply_unlock_patch(input_path: str, output_path: Optional[str] = None) -> UnlockPatchReport:
@@ -336,7 +396,7 @@ def apply_unlock_patch(input_path: str, output_path: Optional[str] = None) -> Un
                 report.messages.append(f"Deleted variable: {var_name}")
 
     # Step 2: append the certificate variables into the FF space after the chain
-    certs = _generate_certificates()
+    certs, ca_private_pem = _generate_certificates()
     last = target_recs[-1]
     write_pos = last.offset + last.total
     # the store chain may have trailing deleted/invalid records; find the first FF
@@ -387,12 +447,27 @@ def apply_unlock_patch(input_path: str, output_path: Optional[str] = None) -> Un
     report.byte_diffs = diffs
     report.status = "success"
     report.output_path = output_path
+    # Save the decode key: the machine encrypts the unlock request with the
+    # injected certificate's public key — the private half is the ONLY way to
+    # read the code back out of the LogonRequest. Losing it means a re-patch.
+    key_path = os.path.splitext(output_path)[0] + "_cert_private_key.pem"
+    try:
+        write_file_atomic(key_path, ca_private_pem)
+        report.messages.append(
+            f"Decode key saved to {key_path} — keep it with the patched image. "
+            "The app's 'Decode Unlock Code' tool needs it after the machine "
+            "writes the LogonRequest."
+        )
+    except Exception as exc:
+        report.messages.append(
+            f"WARNING: could not save the decode key ({exc}). Without it the "
+            "LogonRequest cannot be decoded locally; re-run the patch."
+        )
     report.messages.append(
         f"Patched image written to {output_path} ({diffs} bytes changed). "
-        "Next: flash the patched image, expect POST error 0177, boot with U1 "
-        "for the QR/unlock screen. With the accept-any-code patch applied "
-        "(Lenovo Unlock tab: Prepare Full Unlock) pressing Enter clears the "
-        "SVP; otherwise decode the LogonRequest via a code service. Either "
-        "way, restore SN/MTM/UUID with U1 afterwards."
+        "Next: flash the patched image, expect POST error 0177, boot with U1, "
+        "save the LogonRequest.txt from the USB key, then use the app's "
+        "'Decode Unlock Code' tool with the saved private key to get the "
+        "16-digit code. Type the code, then restore SN/MTM/UUID with U1."
     )
     return report
