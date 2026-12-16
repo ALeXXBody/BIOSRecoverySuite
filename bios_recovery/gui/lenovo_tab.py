@@ -26,8 +26,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from bios_recovery.gui.outputs import confirm_overwrite, derived_path
 from bios_recovery.core.rebuild_verify import describe, verify_rebuild
+from bios_recovery.gui.outputs import confirm_overwrite, derived_path
 from bios_recovery.platforms.intel.me.thinkshield_unlock import apply_unlock_patch
 from bios_recovery.platforms.intel.uefi_patcher import UEFIPatcher, UEFIPatchError
 
@@ -333,7 +333,8 @@ class LenovoTab(QWidget):
             "3. Power off, boot with the U1 dongle.\n"
             "4. On the QR/unlock screen press Enter (any input is accepted).\n"
             "5. Restore SN/MTM/UUID with the U1 tool.\n\n"
-            "Keep the original dump: re-flashing it restores the machine\nto its previous state at any time.",
+            "Keep the original dump: re-flashing it restores the machine\n"
+            "to its previous state at any time.",
         )
 
     # ---- pattern patches -------------------------------------------------
