@@ -11,6 +11,7 @@ import binascii
 import struct as _struct
 
 from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric import padding as _padding
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from cryptography.x509.oid import NameOID
 
@@ -63,8 +64,6 @@ def test_lenovo_ca_is_4096_bit_and_per_machine_1024_bit():
 # decode_logon_request: the machine encrypts the CBBR request (16-digit code
 # at plaintext offset 0x23) with the injected CA's public key
 # ---------------------------------------------------------------------------
-
-from cryptography.hazmat.primitives.asymmetric import padding as _padding
 
 
 def _make_request(code: str) -> bytes:
