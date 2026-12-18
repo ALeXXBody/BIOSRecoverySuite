@@ -14,14 +14,18 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -52,146 +56,343 @@ class LenovoTab(QWidget):
         self.current_dump = None
         self._scan_results = {}
         self._dxe_entries = []
+        self._decode_key_path = None  # remembered by Step 1, used by Step 3
         self._build()
         self._reload_dxe_registry()
 
     def _build(self):
-        layout = QVBoxLayout(self)
+        from PySide6.QtGui import QFont
 
-        layout.addWidget(QLabel("Works on the file loaded in the header (File > Open)."))
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 8)
+        root.setSpacing(10)
 
-        # ---- ThinkShield MEC17xx unlock -------------------------------
-        ts_group = QGroupBox(
-            "ThinkShield MEC17xx Unlock (X13 Gen4 / T14 Gen3+ / P14s+P16s Gen3+ / T16 Gen2)"
+        # ---- header ---------------------------------------------------
+        title = QLabel(
+            "<b>Supervisor Password Unlock</b> — ThinkPad MEC17xx machines "
+            "(X13 Gen4 / T14 Gen3+ / P14s+P16s Gen3+ / T16 Gen2). "
+            "All steps are offline."
         )
-        ts_layout = QVBoxLayout(ts_group)
-        ts_layout.addWidget(
-            QLabel(
-                "All offline (hardware-proven on X13 Yoga Gen 4):\n"
-                "1. Prepare the unlock image (NVRAM patch; keeps a private decode key)\n"
-                "2. Plug the U1 key in BEFORE power-on -> power on -> F1 -> the QR screen\n"
-                "   -> 'Save to File' writes LogonRequest.txt to the U1 stick\n"
-                "3. Decode Unlock Code with the saved key -> type the 16-digit code\n"
-                "   WITH THE STICK PLUGGED IN -> the U1 Maintenance Utilities open:\n"
-                "   Initialize EEPROM, restore SN/MTM/UUID + brand name\n"
-                "4. Security -> Certificate-based BIOS Authentication -> decode the\n"
-                "   Reset Request the same way -> set own password -> restart -> remove it"
-            )
+        title.setWordWrap(True)
+        root.addWidget(title)
+
+        self.file_label = QLabel("No dump loaded — open one via File > Open")
+        self.file_label.setStyleSheet("color: #888;")
+        root.addWidget(self.file_label)
+
+        # scrollable body so small windows still show every step
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setSpacing(10)
+
+        bold = QFont()
+        bold.setBold(True)
+
+        # ---- generation sub-tabs --------------------------------------
+        self.chip_tabs = QTabWidget()
+        layout.addWidget(self.chip_tabs)
+
+        mec_tab = QWidget()
+        steps_layout = QVBoxLayout(mec_tab)
+        steps_layout.setSpacing(10)
+
+        # ---- STEP 1 ---------------------------------------------------
+        s1 = QGroupBox("Step 1 — Prepare the unlock image")
+        s1l = QVBoxLayout(s1)
+        s1l.addWidget(QLabel(
+            "Builds the patched BIOS image from the loaded dump."
+        ))
+        self.svp_flag_chk = QCheckBox(
+            "Also clear the SVP-installed flag (LenovoSecurityConfig) — extra "
+            "step, not needed by the proven flow"
         )
-        ts_btn_row = QHBoxLayout()
-        self.thinkshield_btn = QPushButton("Prepare Unlock Image (recommended)")
+        self.svp_flag_chk.setChecked(False)
+        s1l.addWidget(self.svp_flag_chk)
+        row1 = QHBoxLayout()
+        self.thinkshield_btn = QPushButton("Prepare Unlock Image")
         self.thinkshield_btn.clicked.connect(self.apply_thinkshield)
-        ts_btn_row.addWidget(self.thinkshield_btn)
-        self.decode_btn = QPushButton("Decode Unlock Code from Logon/Reset Request...")
-        self.decode_btn.clicked.connect(self.decode_logon_request_ui)
-        ts_btn_row.addWidget(self.decode_btn)
-        self.svpclear_btn = QPushButton("Clear SVP State Flag Only")
-        self.svpclear_btn.clicked.connect(self.apply_svp_clear)
-        ts_btn_row.addWidget(self.svpclear_btn)
-        ts_btn_row.addStretch(1)
-        ts_layout.addLayout(ts_btn_row)
+        row1.addWidget(self.thinkshield_btn)
+        row1.addStretch(1)
+        s1l.addLayout(row1)
+        self.out_label = QLabel("")
+        self.out_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.out_label.setWordWrap(True)
+        self.out_label.setStyleSheet("color: #2e7d32;")
+        s1l.addWidget(self.out_label)
+        steps_layout.addWidget(s1)
 
+        # ---- STEP 2 ---------------------------------------------------
+        s2 = QGroupBox("Step 2 — Flash it and get the first request")
+        s2l = QVBoxLayout(s2)
+        s2l.addWidget(QLabel(
+            "☐  Flash the image to the chip (verify each read-back)\n"
+            "☐  Plug the U1 key in BEFORE power-on\n"
+            "☐  Power on → POST error 0177 appears (expected)\n"
+            "☐  The first QR screen appears: 'Certificate-based Authentication'\n"
+            "☐  Click 'click here' → text view → 'Save to File' →\n"
+            "     LogonRequest.txt is written to the U1 stick"
+        ))
+        steps_layout.addWidget(s2)
+
+        # ---- STEP 3 ---------------------------------------------------
+        s3 = QGroupBox("Step 3 — Decode the unlock code")
+        s3l = QVBoxLayout(s3)
+
+        dec_row = QHBoxLayout()
+        self.decode_btn = QPushButton("Open Request File & Decode…")
+        self.decode_btn.setToolTip(
+            "Accepts LogonRequest.txt and ResetRequest.txt from the U1 stick."
+        )
+        self.decode_btn.clicked.connect(self.decode_logon_request_ui)
+        dec_row.addWidget(self.decode_btn)
+        dec_row.addStretch(1)
+        s3l.addLayout(dec_row)
+
+        self.code_display = QLineEdit()
+        f = QFont("Monospace")
+        f.setPointSize(16)
+        f.setBold(True)
+        self.code_display.setFont(f)
+        self.code_display.setReadOnly(True)
+        self.code_display.setAlignment(Qt.AlignCenter)
+        self.code_display.setPlaceholderText("———— ———— ———— ————")
+        self.code_display.setMinimumHeight(44)
+        s3l.addWidget(self.code_display)
+
+        self.code_note = QLabel(
+            "The request and code regenerate on every boot. Decode the file you\n"
+            "just saved, then type the code immediately — do not reboot in between,\n"
+            "and keep the U1 key plugged in while entering it."
+        )
+        self.code_note.setWordWrap(True)
+        self.code_note.setStyleSheet("color: #888;")
+        s3l.addWidget(self.code_note)
+        steps_layout.addWidget(s3)
+
+        # ---- STEP 4 ---------------------------------------------------
+        s4 = QGroupBox("Step 4 — Second request and the finish")
+        s4l = QVBoxLayout(s4)
+        s4l.addWidget(QLabel(
+            "☐  Type the code WITH THE U1 KEY PLUGGED IN (without it the\n"
+            "     machine fails with 'SVP error' and self-heals)\n"
+            "☐  BIOS setup opens → Settings → Certificate-based\n"
+            "     Authentication → the second QR screen appears\n"
+            "☐  Click 'click here' → 'Save to File' → ResetRequest.txt is\n"
+            "     written to the U1 stick\n"
+            "☐  Decode it with the same Step 3 button, type the code\n"
+            "☐  The U1 Maintenance Utilities menu opens → Initialize EEPROM\n"
+            "     (wipes the SVP and the machine identity)\n"
+            "☐  Restore the identity: SN + MTM (C0 = 1S + 10-char MTM +\n"
+            "     8-char SN), board SN (B0), UUID, Brand name\n"
+            "☐  Set your own supervisor password → restart → remove it\n"
+            "     (this clears POST error 0177)"
+        ))
+        steps_layout.addWidget(s4)
+        steps_layout.addStretch(1)
+        self.chip_tabs.addTab(mec_tab, "MEC17xx")
+
+        # ---- MEC15xx/16xx info tab ------------------------------------
+        mec15_tab = QWidget()
+        m15_layout = QVBoxLayout(mec15_tab)
+        m15_layout.setSpacing(10)
+        m15_title = QLabel(
+            "<b>MEC15xx / MEC16xx generations (e.g. MEC1503)</b>"
+        )
+        m15_title.setWordWrap(True)
+        m15_layout.addWidget(m15_title)
+        a1 = QGroupBox("About")
+        a1l = QVBoxLayout(a1)
+        a1l.addWidget(QLabel(
+            "Same EC family as MEC17xx. The certificate flow in this app is\n"
+            "built against the MEC17xx NVRAM store format — use the MEC17xx\n"
+            "tab only for machines with an MEC17xx EC. A dedicated MEC15xx/16xx\n"
+            "guide in the same Step 1–4 shape will be added here."
+        ))
+        m15_layout.addWidget(a1)
+        a2 = QGroupBox("Machine-side steps (same as the MEC17xx flow)")
+        a2l = QVBoxLayout(a2)
+        a2l.addWidget(QLabel(
+            "☐  Identity restore (SN / MTM / board SN / UUID / Brand name)\n"
+            "     — same maintenance utilities menus\n"
+            "☐  Request decoding — same button and key handling as Step 3\n"
+            "☐  The certificate-based reset flow — same machine-side steps"
+        ))
+        m15_layout.addWidget(a2)
+        m15_layout.addStretch(1)
+        self.chip_tabs.addTab(mec15_tab, "MEC15xx/16xx")
+
+        # ---- Nuvoton info tab -----------------------------------------
+        nuv_tab = QWidget()
+        nuv_layout = QVBoxLayout(nuv_tab)
+        nuv_layout.setSpacing(10)
+        nuv_title = QLabel(
+            "<b>Nuvoton ECs (NPCE288 / NPCE388 — e.g. X390 / X13 Gen 1–3 era)</b>"
+        )
+        nuv_title.setWordWrap(True)
+        nuv_layout.addWidget(nuv_title)
+        b1 = QGroupBox("About")
+        b1l = QVBoxLayout(b1)
+        b1l.addWidget(QLabel(
+            "These machines use a Nuvoton EC instead of a Microchip MEC.\n"
+            "The supervisor password data lives in the Nuvoton EC and is\n"
+            "handled with a hardware programmer (SVOD4 / equivalent) per the\n"
+            "community procedure, followed by the same maintenance-utility\n"
+            "identity restore. A Nuvoton guide in the same Step 1–4 shape\n"
+            "will be added here."
+        ))
+        nuv_layout.addWidget(b1)
+        b2 = QGroupBox("Machine-side steps (same as the MEC17xx flow)")
+        b2l = QVBoxLayout(b2)
+        b2l.addWidget(QLabel(
+            "☐  Identity restore (SN / MTM / board SN / UUID / Brand name)\n"
+            "     — same maintenance utilities menus\n"
+            "☐  Request decoding — same button and key handling as Step 3"
+        ))
+        nuv_layout.addWidget(b2)
+        nuv_layout.addStretch(1)
+        self.chip_tabs.addTab(nuv_tab, "Nuvoton")
+
+        # ---- log ------------------------------------------------------
+        log_group = QGroupBox("Log")
+        lg = QVBoxLayout(log_group)
+        self.log_text = QPlainTextEdit()
+        self.log_text.setReadOnly(True)
+        self.log_text.setMaximumHeight(140)
+        lg.addWidget(self.log_text)
+        layout.addWidget(log_group)
+
+        # ---- advanced tools (collapsed) -------------------------------
+        self.adv_toggle = QPushButton(
+            "▸ Advanced tools (other unlock methods, pattern patches, DXE)"
+        )
+        self.adv_toggle.setFlat(True)
+        self.adv_toggle.setStyleSheet("text-align: left; color: #888;")
+        self.adv_toggle.clicked.connect(self._toggle_advanced)
+        layout.addWidget(self.adv_toggle)
+
+        self.adv_panel = QWidget()
+        adv = QVBoxLayout(self.adv_panel)
+        adv.setContentsMargins(0, 0, 0, 0)
+
+        # detection
+        self.detect_btn = QPushButton("Detect Lenovo Features")
+        self.detect_btn.clicked.connect(self.run_detect)
+        adv.addWidget(self.detect_btn)
+        self.detect_text = QPlainTextEdit()
+        self.detect_text.setReadOnly(True)
+        self.detect_text.setMaximumHeight(110)
+        adv.addWidget(self.detect_text)
+
+        # standalone SVP flag clear
+        adv_row = QHBoxLayout()
+        self.svpclear_btn = QPushButton("Clear SVP State Flag Only")
+        self.svpclear_btn.setToolTip(
+            "Flips the SVP-installed flag in LenovoSecurityConfig without the\n"
+            "certificate set. Diagnostic helper; the full Step 1 patch includes it."
+        )
+        self.svpclear_btn.clicked.connect(self.apply_svp_clear)
+        adv_row.addWidget(self.svpclear_btn)
+        adv_row.addStretch(1)
+        adv.addLayout(adv_row)
+
+        # experimental body patch
         self.body_patch_chk = QCheckBox(
             "Experimental: also patch the BIOS body to accept any code "
-            "(some machines refuse to boot a modified body - test with your own risk)"
+            "(some machines refuse to boot a modified body — own risk)"
         )
         self.body_patch_chk.setChecked(False)
-        ts_layout.addWidget(self.body_patch_chk)
+        adv.addWidget(self.body_patch_chk)
         self.body_chain_btn = QPushButton("Experimental: NVRAM + body patch + verify")
         self.body_chain_btn.setEnabled(False)
         self.body_chain_btn.clicked.connect(self.prepare_mec17xx_unlock)
         self.body_patch_chk.toggled.connect(self.body_chain_btn.setEnabled)
-        ts_layout.addWidget(self.body_chain_btn)
-        layout.addWidget(ts_group)
+        adv.addWidget(self.body_chain_btn)
 
-        # ---- detection -----------------------------------------------
-        self.detect_btn = QPushButton("Detect Lenovo Features")
-        self.detect_btn.clicked.connect(self.run_detect)
-        layout.addWidget(self.detect_btn)
-
-        self.detect_text = QPlainTextEdit()
-        self.detect_text.setReadOnly(True)
-        self.detect_text.setMaximumHeight(130)
-        layout.addWidget(self.detect_text)
-
-        # ---- pattern patch groups ------------------------------------
+        # pattern patch groups
         pattern_group = QGroupBox("UEFIPatch Groups (dry-run scan first)")
         pg_layout = QVBoxLayout(pattern_group)
-
         scan_row = QHBoxLayout()
         self.scan_btn = QPushButton("Scan (Dry Run)")
         self.scan_btn.clicked.connect(self.run_scan)
         scan_row.addWidget(self.scan_btn)
         scan_row.addStretch(1)
         pg_layout.addLayout(scan_row)
-
         self.groups_table = QTableWidget(0, 5)
         self.groups_table.setHorizontalHeaderLabels(
             ["Apply", "Group", "Matches", "Models", "Description"]
         )
         self.groups_table.setColumnWidth(0, 50)
         self.groups_table.setColumnWidth(2, 70)
+        self.groups_table.setMaximumHeight(140)
         pg_layout.addWidget(self.groups_table)
-
         apply_row = QHBoxLayout()
         self.apply_btn = QPushButton("Apply Selected Pattern Patches")
         self.apply_btn.clicked.connect(self.apply_patches)
         apply_row.addWidget(self.apply_btn)
         apply_row.addStretch(1)
         pg_layout.addLayout(apply_row)
+        pg_layout.addWidget(QLabel(
+            "Patches apply only where their byte patterns are found. "
+            "Verify your dump against a second read before flashing."
+        ))
+        adv.addWidget(pattern_group)
 
-        pg_layout.addWidget(
-            QLabel(
-                "Patches apply only where their byte patterns are found. "
-                "Verify your dump against a second read before flashing."
-            )
-        )
-        layout.addWidget(pattern_group)
-
-        # ---- DXE driver replacement ----------------------------------
+        # DXE driver replacement
         dxe_group = QGroupBox("DXE Driver Replacement (autopatch binaries)")
         dxe_layout = QVBoxLayout(dxe_group)
-
         self.dxe_table = QTableWidget(0, 5)
         self.dxe_table.setHorizontalHeaderLabels(
             ["Apply", "Key", "Target GUID", "Verified", "Binary"]
         )
+        self.dxe_table.setMaximumHeight(140)
         dxe_layout.addWidget(self.dxe_table)
-
         dxe_btn_row = QHBoxLayout()
         self.dxe_apply_btn = QPushButton("Apply Selected DXE Replacements")
         self.dxe_apply_btn.clicked.connect(self.apply_dxe)
         dxe_btn_row.addWidget(self.dxe_apply_btn)
-
         self.derive_btn = QPushButton("Derive From Pair (original + patched)...")
         self.derive_btn.clicked.connect(self.derive_from_pair)
         dxe_btn_row.addWidget(self.derive_btn)
+        self.autopatch_btn = QPushButton("Run Full Autopatch (drivers + NVRAM clean)")
+        self.autopatch_btn.clicked.connect(self.run_full_autopatch)
+        dxe_btn_row.addWidget(self.autopatch_btn)
         dxe_btn_row.addStretch(1)
         dxe_layout.addLayout(dxe_btn_row)
-
         self.dxe_consent = QCheckBox(
             "I understand driver replacement modifies critical firmware code"
         )
         dxe_layout.addWidget(self.dxe_consent)
+        adv.addWidget(dxe_group)
 
-        autopatch_row = QHBoxLayout()
-        self.autopatch_btn = QPushButton("Run Full Autopatch (drivers + NVRAM clean)")
-        self.autopatch_btn.clicked.connect(self.run_full_autopatch)
-        autopatch_row.addWidget(self.autopatch_btn)
-        autopatch_row.addStretch(1)
-        dxe_layout.addLayout(autopatch_row)
-        layout.addWidget(dxe_group)
+        self.adv_panel.setVisible(False)
+        layout.addWidget(self.adv_panel)
 
-        self.log_text = QPlainTextEdit()
-        self.log_text.setReadOnly(True)
-        self.log_text.setMaximumHeight(140)
-        layout.addWidget(self.log_text)
+        layout.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(body)
+        root.addWidget(scroll)
+
+    # ------------------------------------------------------------------
+
+    def _toggle_advanced(self):
+        visible = not self.adv_panel.isVisible()
+        self.adv_panel.setVisible(visible)
+        self.adv_toggle.setText(
+            "▾ Advanced tools (other unlock methods, pattern patches, DXE)"
+            if visible else
+            "▸ Advanced tools (other unlock methods, pattern patches, DXE)"
+        )
 
     # ------------------------------------------------------------------
 
     def set_file(self, path: str):
         self.current_dump = path
         self._clear_scan()
+        self.file_label.setText(f"Loaded: {path}")
+        self.file_label.setStyleSheet("color: #2e7d32;")
         self._log(f"Loaded {path}")
 
     def _clear_scan(self):
@@ -259,6 +460,7 @@ class LenovoTab(QWidget):
         if not confirm_overwrite(self, out):
             return
         path = self.current_dump
+        include_flag_clear = self.svp_flag_chk.isChecked()
 
         def task():
             step1 = out + ".thinkshield"
@@ -266,6 +468,10 @@ class LenovoTab(QWidget):
                 r1 = apply_unlock_patch(path, step1)
                 if r1.status != "success":
                     return {"error": f"ThinkShield patch failed: {r1.status}", "msgs": r1.messages}
+                if not include_flag_clear:
+                    # deliver the exact hardware-proven pattern, nothing else
+                    os.replace(step1, out)
+                    return {"think": r1, "svp": None, "output": out}
                 r2 = clear_svp_state(step1, out)
                 if r2.status != "success":
                     # SVP flag clear is optional; deliver the ThinkShield-only image
@@ -333,24 +539,16 @@ class LenovoTab(QWidget):
                       "image kept ThinkShield-only")
         if result.get("step1_kept"):
             self._log("  SVP flag clear skipped; delivering the ThinkShield-only image")
+        # The decode key is remembered internally and used automatically by
+        # Step 3 — the user never needs to handle it.
+        key_path = os.path.splitext(out)[0] + "_cert_private_key.pem"
+        self._decode_key_path = key_path if os.path.exists(key_path) else None
+        self.out_label.setText(f"Image: {out}")
         QMessageBox.information(
             self,
             "Unlock Image Ready",
-            f"Output: {out}\n\n"
-            "Bench procedure (all offline, hardware-proven):\n"
-            "1. Flash the chip from this image (verify each read-back).\n"
-            "2. Plug the U1 key in BEFORE power-on, power on, press F1.\n"
-            "3. 'Certificate-based Authentication' QR screen: 'Save to File'\n"
-            "    writes LogonRequest.txt to the U1 stick - decode it with the\n"
-            "    saved key (button above).\n"
-            "4. Type the 16-digit code WITH THE STICK PLUGGED IN (without it\n"
-            "    the machine fails with 'SVP error' and self-heals).\n"
-            "5. The U1 Maintenance Utilities menu opens: Initialize EEPROM\n"
-            "    (wipes SVP + machine identity), restore serial/MTM/UUID +\n"
-            "    brand name (C0 entry = 1S + 10-char MTM + 8-char SN).\n"
-            "6. Security -> Certificate-based BIOS Authentication -> decode\n"
-            "    the Reset Request the same way -> set own supervisor\n"
-            "    password -> restart -> remove it (clears POST 0177).\n\n"
+            f"Image: {out}\n\n"
+            "Flash it, then continue with Step 2 on this page.\n"
             "Keep the original dump: re-flashing it restores the machine\n"
             "to its previous state at any time.",
         )
@@ -358,20 +556,33 @@ class LenovoTab(QWidget):
     def decode_logon_request_ui(self):
         req_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Request file (LogonRequest.txt or ResetRequest.txt from the U1 USB key)",
+            "Request file from the U1 stick (LogonRequest.txt or ResetRequest.txt)",
             "",
             "Text (*.txt);;All Files (*)",
         )
         if not req_path:
             return
-        key_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Private decode key (*_cert_private_key.pem from the unlock patch)",
-            "",
-            "PEM (*.pem);;All Files (*)",
-        )
+
+        # Resolve the decode key automatically: remembered from Step 1, or
+        # derived from the naming convention next to the prepared image.
+        key_path = self._decode_key_path
+        if not key_path or not os.path.exists(key_path):
+            if self.current_dump:
+                derived_image = derived_path(self.current_dump, "_unlock_ready.bin")
+                candidate = os.path.splitext(derived_image)[0] + "_cert_private_key.pem"
+                if os.path.exists(candidate):
+                    key_path = candidate
         if not key_path:
-            return
+            self._log("Decode key not found automatically — asking for it")
+            key_path, _ = QFileDialog.getOpenFileName(
+                self,
+                "Decode key (saved next to the unlock image when it was prepared)",
+                "",
+                "PEM (*.pem);;All Files (*)",
+            )
+            if not key_path:
+                return
+        self._decode_key_path = key_path
 
         def task():
             with open(req_path, "rb") as f:
@@ -382,7 +593,9 @@ class LenovoTab(QWidget):
 
         def done(code):
             grouped = " ".join(code[i : i + 4] for i in range(0, len(code), 4))
-            self._log(f"Unlock code decoded: {grouped}")
+            self.code_display.setText(grouped)
+            self.copy_btn.setEnabled(True)
+            self._log(f"Unlock code decoded from {os.path.basename(req_path)}: {grouped}")
             QMessageBox.information(
                 self,
                 "Unlock Code",
