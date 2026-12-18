@@ -1,10 +1,13 @@
 """ThinkShield Unlock Assistant certificate generation.
 
-The five injected certificate variables are self-signed X.509 PEMs with LF line
-endings — the same format the community-patched reference images inject (their
-LenovoBiosCertificate record at NVRAM 0x3012e40 uses `0x0A` line endings).
-OpenSSL's PEM parser inside LenovoCertAuthDxe accepts both, but byte-faithful
-output to the proven-working format is the safer default.
+The 16 injected certificate variables are self-signed X.509 PEMs with LF line
+endings, padded with 0xFF to exactly 2013 bytes — the exact format of the
+hardware-verified working cert-mode store (ThinkPad X13 Yoga Gen 4 unlocked
+2026-12; structure cross-checked against the QR-working T14s Gen 4 image).
+
+Structure: CN=Lenovo RSA-4096 CA (also used as Backup), RSA-2048 leaves with
+20-digit numeric CNs, all basicConstraints(critical, CA=FALSE), every variable
+with its own dedicated GUID.
 """
 
 import binascii
@@ -16,47 +19,51 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from cryptography.x509.oid import NameOID
 
 from bios_recovery.platforms.intel.me.thinkshield_unlock import (
+    CERT_DATA_SIZE,
+    CERT_VARIABLES,
     SVP_CONFIG_GUID_LE,
     _generate_certificates,
     clear_svp_state,
     decode_logon_request,
 )
 
-EXPECTED_VARS = {
-    "LenovoBiosCertificate",
-    "LenovoBiosCertificateBackup",
-    "LNV_CER_0",
-    "LNV_CER_1",
-    "Security_Key_certificate",
-}
+EXPECTED_VARS = {name for name, _guid in CERT_VARIABLES}
 
 
-def test_all_five_certificate_variables_are_generated():
+def test_all_certificate_variables_are_generated():
     certs, _key = _generate_certificates()
     assert set(certs) == EXPECTED_VARS
+    assert len(certs) == 16
     assert certs["LenovoBiosCertificate"] == certs["LenovoBiosCertificateBackup"]
 
 
-def test_certificates_are_valid_x509_pem_with_lf_line_endings():
+def test_certificates_are_valid_x509_pem_padded_to_2013():
     certs, key_pem = _generate_certificates()
-    for name, pem in certs.items():
+    for name, blob in certs.items():
+        assert len(blob) == CERT_DATA_SIZE, name
+        pem = blob.rstrip(b"\xff")
+        assert blob[len(pem):] == b"\xff" * (CERT_DATA_SIZE - len(pem)), name
         assert pem.startswith(b"-----BEGIN CERTIFICATE-----\n"), name
         assert pem.endswith(b"-----END CERTIFICATE-----\n"), name
         assert b"\r" not in pem  # LF line endings, like the reference images
         cert = x509.load_pem_x509_certificate(pem)  # would raise on garbage
         assert cert.subject == cert.issuer  # self-signed
-        assert cert.public_key().key_size in (1024, 4096)
+        assert cert.public_key().key_size in (2048, 4096)
+        bc = cert.extensions.get_extension_for_class(x509.BasicConstraints)
+        assert bc.critical is True and bc.value.ca is False
 
 
-def test_lenovo_ca_is_4096_bit_and_per_machine_1024_bit():
+def test_lenovo_ca_is_4096_bit_and_per_machine_2048_bit():
     certs, key_pem = _generate_certificates()
     ca = x509.load_pem_x509_certificate(certs["LenovoBiosCertificate"])
     assert ca.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == "Lenovo"
     assert ca.public_key().key_size == 4096  # machine encrypts 512-byte requests
-    for var in ("LNV_CER_0", "LNV_CER_1", "Security_Key_certificate"):
+    for var in EXPECTED_VARS - {"LenovoBiosCertificate", "LenovoBiosCertificateBackup"}:
         c = x509.load_pem_x509_certificate(certs[var])
-        assert c.public_key().key_size == 1024
+        assert c.public_key().key_size == 2048
         assert c.subject != ca.subject  # per-machine, not the CA
+        cn = c.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+        assert len(cn) == 20 and cn.isdigit()
     # the returned private key is the CA's decode key
     priv = load_pem_private_key(key_pem, password=None)
     assert priv.public_key().public_numbers() == ca.public_key().public_numbers()

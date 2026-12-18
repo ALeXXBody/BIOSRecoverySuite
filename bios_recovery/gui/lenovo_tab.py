@@ -67,18 +67,22 @@ class LenovoTab(QWidget):
         ts_layout = QVBoxLayout(ts_group)
         ts_layout.addWidget(
             QLabel(
-                "All offline:\n"
+                "All offline (hardware-proven on X13 Yoga Gen 4):\n"
                 "1. Prepare the unlock image (NVRAM patch; keeps a private decode key)\n"
-                "2. Flash it -> POST 0177 -> boot with the U1 dongle -> save LogonRequest.txt\n"
+                "2. Plug the U1 key in BEFORE power-on -> power on -> F1 -> the QR screen\n"
+                "   -> 'Save to File' writes LogonRequest.txt to the U1 stick\n"
                 "3. Decode Unlock Code with the saved key -> type the 16-digit code\n"
-                "4. Restore SN/MTM/UUID with the U1 tool"
+                "   WITH THE STICK PLUGGED IN -> the U1 Maintenance Utilities open:\n"
+                "   Initialize EEPROM, restore SN/MTM/UUID + brand name\n"
+                "4. Security -> Certificate-based BIOS Authentication -> decode the\n"
+                "   Reset Request the same way -> set own password -> restart -> remove it"
             )
         )
         ts_btn_row = QHBoxLayout()
         self.thinkshield_btn = QPushButton("Prepare Unlock Image (recommended)")
         self.thinkshield_btn.clicked.connect(self.apply_thinkshield)
         ts_btn_row.addWidget(self.thinkshield_btn)
-        self.decode_btn = QPushButton("Decode Unlock Code from LogonRequest...")
+        self.decode_btn = QPushButton("Decode Unlock Code from Logon/Reset Request...")
         self.decode_btn.clicked.connect(self.decode_logon_request_ui)
         ts_btn_row.addWidget(self.decode_btn)
         self.svpclear_btn = QPushButton("Clear SVP State Flag Only")
@@ -333,21 +337,30 @@ class LenovoTab(QWidget):
             self,
             "Unlock Image Ready",
             f"Output: {out}\n\n"
-            "Bench procedure (all offline):\n"
+            "Bench procedure (all offline, hardware-proven):\n"
             "1. Flash the chip from this image (verify each read-back).\n"
-            "2. Boot: normal boot is expected (some builds may show POST 0177).\n"
-            "3. If the unlock screen appears: save LogonRequest.txt, decode\n"
-            "    it with the saved key (button above), type the 16-digit code.\n"
-            "4. If it boots normally: press F1 - Setup should open without a\n"
-            "    password prompt.\n"
-            "5. Check SN/MTM/UUID in Setup; restore with U1 only if cleared.\n\n"
+            "2. Plug the U1 key in BEFORE power-on, power on, press F1.\n"
+            "3. 'Certificate-based Authentication' QR screen: 'Save to File'\n"
+            "    writes LogonRequest.txt to the U1 stick - decode it with the\n"
+            "    saved key (button above).\n"
+            "4. Type the 16-digit code WITH THE STICK PLUGGED IN (without it\n"
+            "    the machine fails with 'SVP error' and self-heals).\n"
+            "5. The U1 Maintenance Utilities menu opens: Initialize EEPROM\n"
+            "    (wipes SVP + machine identity), restore serial/MTM/UUID +\n"
+            "    brand name (C0 entry = 1S + 10-char MTM + 8-char SN).\n"
+            "6. Security -> Certificate-based BIOS Authentication -> decode\n"
+            "    the Reset Request the same way -> set own supervisor\n"
+            "    password -> restart -> remove it (clears POST 0177).\n\n"
             "Keep the original dump: re-flashing it restores the machine\n"
             "to its previous state at any time.",
         )
 
     def decode_logon_request_ui(self):
         req_path, _ = QFileDialog.getOpenFileName(
-            self, "LogonRequest file (txt from the U1 USB key)", "", "All Files (*)"
+            self,
+            "Request file (LogonRequest.txt or ResetRequest.txt from the U1 USB key)",
+            "",
+            "Text (*.txt);;All Files (*)",
         )
         if not req_path:
             return
@@ -368,13 +381,16 @@ class LenovoTab(QWidget):
             return decode_logon_request(req, key)
 
         def done(code):
-            self._log(f"Unlock code decoded: {code}")
+            grouped = " ".join(code[i : i + 4] for i in range(0, len(code), 4))
+            self._log(f"Unlock code decoded: {grouped}")
             QMessageBox.information(
                 self,
                 "Unlock Code",
-                f"{code}\n\n"
+                f"{grouped}\n\n"
                 "Type this code on the machine's unlock screen within the\n"
-                "2-hour window shown there. Then restore SN/MTM/UUID with U1.",
+                "2-hour window shown there, WITHOUT rebooting in between\n"
+                "(the request and code regenerate on every boot).\n"
+                "Keep the U1 key plugged in while entering it.",
             )
 
         self._run_task(task, done, button=self.decode_btn)
