@@ -191,33 +191,76 @@ class LenovoTab(QWidget):
         steps_layout.addStretch(1)
         self.chip_tabs.addTab(mec_tab, "MEC17xx")
 
-        # ---- MEC15xx/16xx info tab ------------------------------------
+        # ---- MEC15xx/16xx tab: the badcaps AUTO-PATCHER flow ------------
+        # (Knucklegrumble, badcaps thread 65996 — supervisor-password bypass
+        #  for Lenovo machines up to the 8th generation: 2 patched DXE
+        #  drivers + clean NVRAM volume, one-time bypass, then original
+        #  image back and factory defaults)
         mec15_tab = QWidget()
         m15_layout = QVBoxLayout(mec15_tab)
         m15_layout.setSpacing(10)
         m15_title = QLabel(
-            "<b>MEC15xx / MEC16xx generations (e.g. MEC1503)</b>"
+            "<b>Auto-Patcher flow — Lenovo machines up to 8th gen</b> "
+            "(xx40–xx80: T460–T480, X240–X280, X1C6, P50s/P51/P52 …)"
         )
         m15_title.setWordWrap(True)
         m15_layout.addWidget(m15_title)
-        a1 = QGroupBox("About")
+
+        a1 = QGroupBox("Step 1 — Prepare the autopatched image")
         a1l = QVBoxLayout(a1)
         a1l.addWidget(QLabel(
-            "Same EC family as MEC17xx. The certificate flow in this app is\n"
-            "built against the MEC17xx NVRAM store format — use the MEC17xx\n"
-            "tab only for machines with an MEC17xx EC. A dedicated MEC15xx/16xx\n"
-            "guide in the same Step 1–4 shape will be added here."
+            "Injects the two patched DXE drivers (BootOption +\n"
+            "LenovoTranslateService) and replaces the NVRAM volume with a\n"
+            "clean copy. Based on Knucklegrumble's autopatcher (badcaps\n"
+            "thread 65996). Verify your dump with a second read first."
         ))
+        self.autopatch_consent = QCheckBox(
+            "I understand driver replacement modifies critical firmware code"
+        )
+        self.autopatch_consent.setChecked(False)
+        a1l.addWidget(self.autopatch_consent)
+        a1row = QHBoxLayout()
+        self.autopatch_btn = QPushButton("Run Full Autopatch")
+        self.autopatch_btn.clicked.connect(self.run_full_autopatch)
+        a1row.addWidget(self.autopatch_btn)
+        a1row.addStretch(1)
+        a1l.addLayout(a1row)
+        self.autopatch_out_label = QLabel("")
+        self.autopatch_out_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.autopatch_out_label.setWordWrap(True)
+        self.autopatch_out_label.setStyleSheet("color: #2e7d32;")
+        a1l.addWidget(self.autopatch_out_label)
         m15_layout.addWidget(a1)
-        a2 = QGroupBox("Machine-side steps (same as the MEC17xx flow)")
+
+        a2 = QGroupBox("Step 2 — Flash the PATCHED image and do the bypass")
         a2l = QVBoxLayout(a2)
         a2l.addWidget(QLabel(
-            "☐  Identity restore (SN / MTM / board SN / UUID / Brand name)\n"
-            "     — same maintenance utilities menus\n"
-            "☐  Request decoding — same button and key handling as Step 3\n"
-            "☐  The certificate-based reset flow — same machine-side steps"
+            "☐  Flash the autopatched image (verify each read-back)\n"
+            "☐  Boot (you may have to: hold the anti-tamper switch with\n"
+            "     tape the whole time, and/or remove the disk if locked)\n"
+            "☐  Press ENTER / F1 to enter BIOS settings\n"
+            "☐  Enter any character when asked for Supervisor Password\n"
+            "☐  Press ENTER when it shows Hardware ID\n"
+            "☐  Press SPACE twice when asked\n"
+            "☐  Turn the machine off"
         ))
         m15_layout.addWidget(a2)
+
+        a3 = QGroupBox("Step 3 — Restore the original BIOS")
+        a3l = QVBoxLayout(a3)
+        a3l.addWidget(QLabel(
+            "☐  Flash the ORIGINAL dump back (the one you saved before\n"
+            "     patching — it is the only way back if anything went wrong)"
+        ))
+        m15_layout.addWidget(a3)
+
+        a4 = QGroupBox("Step 4 — Reset BIOS settings to factory default")
+        a4l = QVBoxLayout(a4)
+        a4l.addWidget(QLabel(
+            "☐  Boot and enter BIOS: the supervisor password is gone\n"
+            "☐  Load setup defaults (F9) and save (F10)"
+        ))
+        m15_layout.addWidget(a4)
         m15_layout.addStretch(1)
         self.chip_tabs.addTab(mec15_tab, "MEC15xx/16xx")
 
@@ -261,18 +304,11 @@ class LenovoTab(QWidget):
         lg.addWidget(self.log_text)
         layout.addWidget(log_group)
 
-        # ---- advanced tools (collapsed) -------------------------------
-        self.adv_toggle = QPushButton(
-            "▸ Advanced tools (other unlock methods, pattern patches, DXE)"
-        )
-        self.adv_toggle.setFlat(True)
-        self.adv_toggle.setStyleSheet("text-align: left; color: #888;")
-        self.adv_toggle.clicked.connect(self._toggle_advanced)
-        layout.addWidget(self.adv_toggle)
-
-        self.adv_panel = QWidget()
-        adv = QVBoxLayout(self.adv_panel)
-        adv.setContentsMargins(0, 0, 0, 0)
+        # ---- advanced tools (own sub-tab: pattern patches and DXE
+        #      replacement serve multiple EC generations, not only MEC17xx) --
+        adv_tab = QWidget()
+        adv = QVBoxLayout(adv_tab)
+        adv.setContentsMargins(0, 4, 0, 0)
 
         # detection
         self.detect_btn = QPushButton("Detect Lenovo Features")
@@ -353,9 +389,6 @@ class LenovoTab(QWidget):
         self.derive_btn = QPushButton("Derive From Pair (original + patched)...")
         self.derive_btn.clicked.connect(self.derive_from_pair)
         dxe_btn_row.addWidget(self.derive_btn)
-        self.autopatch_btn = QPushButton("Run Full Autopatch (drivers + NVRAM clean)")
-        self.autopatch_btn.clicked.connect(self.run_full_autopatch)
-        dxe_btn_row.addWidget(self.autopatch_btn)
         dxe_btn_row.addStretch(1)
         dxe_layout.addLayout(dxe_btn_row)
         self.dxe_consent = QCheckBox(
@@ -363,9 +396,8 @@ class LenovoTab(QWidget):
         )
         dxe_layout.addWidget(self.dxe_consent)
         adv.addWidget(dxe_group)
-
-        self.adv_panel.setVisible(False)
-        layout.addWidget(self.adv_panel)
+        adv.addStretch(1)
+        self.chip_tabs.addTab(adv_tab, "Advanced tools")
 
         layout.addStretch(1)
 
@@ -376,15 +408,6 @@ class LenovoTab(QWidget):
         root.addWidget(scroll)
 
     # ------------------------------------------------------------------
-
-    def _toggle_advanced(self):
-        visible = not self.adv_panel.isVisible()
-        self.adv_panel.setVisible(visible)
-        self.adv_toggle.setText(
-            "▾ Advanced tools (other unlock methods, pattern patches, DXE)"
-            if visible else
-            "▸ Advanced tools (other unlock methods, pattern patches, DXE)"
-        )
 
     # ------------------------------------------------------------------
 
@@ -860,7 +883,7 @@ class LenovoTab(QWidget):
     def run_full_autopatch(self):
         if not self._require_file():
             return
-        if not self.dxe_consent.isChecked():
+        if not self.autopatch_consent.isChecked():
             QMessageBox.warning(
                 self, "Consent Required", "Tick the consent box before running the autopatch."
             )
@@ -900,20 +923,12 @@ class LenovoTab(QWidget):
                 "steps that succeeded; see the log.\n\n" + report["output_path"],
             )
             return
+        self.autopatch_out_label.setText(f"Image: {report['output_path']}")
         QMessageBox.information(
             self,
             "Autopatch Complete",
-            "Patched image written to:\n" + report["output_path"] + "\n\n[ HOW TO USE THE PATCH ]\n"
-            "1. Flash the PATCHED image\n"
-            "2. Boot and enter BIOS settings (ENTER/F1)\n"
-            "3. Enter any character when asked for Supervisor Password\n"
-            "4. Press Enter when it shows Hardware ID\n"
-            "5. Press Space twice when asked\n"
-            "6. Power off\n"
-            "7. Flash the ORIGINAL image back\n"
-            "8. Reset BIOS settings to factory default\n\n"
-            "You may need to hold the anti-tamper switch (tape) while booting,\n"
-            "and remove the disk if it is locked.",
+            f"Image: {report['output_path']}\n\n"
+            "Flash it, then continue with Step 2 on this page.",
         )
 
     def derive_from_pair(self):
